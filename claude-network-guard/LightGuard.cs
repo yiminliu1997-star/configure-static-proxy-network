@@ -8,12 +8,21 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Net;
+using System.Net.NetworkInformation;
+using Microsoft.Win32;
+using System.Threading.Tasks;
+using ClaudeGuard;
 
 static class Data {
  public static readonly string Root=AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
  public static readonly string State=Path.Combine(Root,"state");
  static JavaScriptSerializer Serializer(){return new JavaScriptSerializer{MaxJsonLength=2097152};}
+ public static Dictionary<string,object> Parse(string json){return (Dictionary<string,object>)Serializer().DeserializeObject(json);}
  public static Dictionary<string,object> Read(string path){
+  using(GuardTrace.Begin("Read JSON",path,0,null))return ReadCore(path);
+ }
+ static Dictionary<string,object> ReadCore(string path){
   for(int attempt=0;;attempt++){
    try{
     using(var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
@@ -32,52 +41,290 @@ static class Data {
  public static bool Fresh(IDictionary<string,object> d,int seconds){DateTime t;if(!DateTime.TryParse(Text(d,"At"),null,System.Globalization.DateTimeStyles.RoundtripKind,out t))return false;double age=(DateTime.UtcNow-t.ToUniversalTime()).TotalSeconds;return age>=-5&&age<=seconds;}
  public static string Json(object value){return Serializer().Serialize(value);}
  public static void Write(string path,object value){
+  WriteRaw(path,Json(value));
+ }
+ public static void WriteRaw(string path,string json){
+  using(GuardTrace.Begin("Publish JSON",path,0,null)){
+   try{WriteRawCore(path,json);GuardTrace.TrackFileAccess("Publish JSON",path,null);}
+   catch(IOException e){GuardTrace.TrackFileAccess("Publish JSON",path,e);throw;}
+  }
+ }
+ static void WriteRawCore(string path,string json){
   string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
-  File.WriteAllText(temp,Json(value),new UTF8Encoding(false));
+  File.WriteAllText(temp,json,new UTF8Encoding(false));
   try{for(int i=0;;i++)try{
    if(File.Exists(path)){string backup=path+"."+Guid.NewGuid().ToString("N")+".bak";File.Replace(temp,path,backup);try{File.Delete(backup);}catch{}}
    else File.Move(temp,path);return;
   }catch(IOException e){int code=e.HResult&65535;if((code!=32&&code!=33)||i>=20)throw;Thread.Sleep(50);}}
   finally{if(File.Exists(temp))try{File.Delete(temp);}catch{}}
  }
- public static void Log(string kind,string message){string p=Path.Combine(State,"events-"+Process.GetCurrentProcess().Id+".jsonl");if(File.Exists(p)&&new FileInfo(p).Length>2097152){if(File.Exists(p+".previous"))File.Delete(p+".previous");File.Move(p,p+".previous");}File.AppendAllText(p,Json(new{At=DateTime.UtcNow.ToString("o"),Kind=kind,Message=message})+Environment.NewLine,Encoding.UTF8);}
+ static readonly object logLock=new object();
+ public static void Log(string kind,string message){
+  if(GuardTrace.Enabled){GuardTrace.Event(kind,message);return;}
+  lock(logLock){
+   string p=Path.Combine(State,"events-"+Process.GetCurrentProcess().Id+".jsonl");
+   if(File.Exists(p)&&new FileInfo(p).Length>2097152){if(File.Exists(p+".previous"))File.Delete(p+".previous");File.Move(p,p+".previous");}
+   File.AppendAllText(p,Json(new{At=DateTime.UtcNow.ToString("o"),Kind=kind,Message=message})+Environment.NewLine,Encoding.UTF8);
+  }
+ }
  public static bool Armed {get{return File.Exists(Path.Combine(State,"armed"));}}
  public static void Lock(string reason){
-  string path=Path.Combine(State,"lock.json");if(File.Exists(path))return;
+  string path=Path.Combine(State,"lock.json");
+  using(GuardTrace.Begin("Create persistent lock",path,0,null)){if(File.Exists(path))return;
   try{using(var f=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.Read)){byte[] b=Encoding.UTF8.GetBytes(Json(new{At=DateTime.UtcNow.ToString("o"),Reason=reason}));f.Write(b,0,b.Length);}}
-  catch(IOException){if(!File.Exists(path))throw;return;}Log("locked",reason);
+  catch(IOException){if(!File.Exists(path))throw;return;}Log("locked",reason);}
+ }
+}
+
+static class InventoryWorker {
+ public static void Run(int parentId,long parentStart,string generation,bool quick){
+  GuardTrace.Initialize(Data.State,"inventory",generation);
+  using(var parent=Process.GetProcessById(parentId)){
+   if(parent.StartTime.ToUniversalTime().Ticks!=parentStart)throw new InvalidOperationException("Monitor identity changed");
+   var cfg=Data.Read(Path.Combine(Data.Root,"config.json"));
+   string node=Data.Text(cfg,"DedicatedNode"),code=Data.Text(cfg,"CodeRoot");
+   int workerId=Process.GetCurrentProcess().Id, sequence=0;
+   using(var scanPulse=new MonitorPulse(Data.State,workerId,"inventory",generation))
+   using(var box=InventoryBox.Create(workerId,generation)){
+   var export=new LatestFile(Path.Combine(Data.State,"process-inventory.json"));
+
+   bool quickLocked=false;
+   do{
+    ++sequence;
+    ScanStep current=null,reported=null;int captureThread=0;string priorStep=null;
+    var fastFailures=new List<string>();string fastError=null;var cycle=Stopwatch.StartNew();long quickMs=0;
+    var task=Task.Run(()=>{
+     try{
+      Volatile.Write(ref captureThread,GuardTrace.ThreadId());
+      var result=ProcessInventory.Capture(node,code,step=>{
+       Volatile.Write(ref current,step);
+       GuardTrace.Phase(step.Id<0?step.Name:"Query executable path",null,step.Id,step.Id<0?null:step.Name);
+      });
+      GuardTrace.Finish();Volatile.Write(ref current,null);
+      if(quick){var quickClock=Stopwatch.StartNew();try{bool locked;string flag=Path.Combine(Data.State,"lock.json");
+       using(GuardTrace.Begin("Read safety lock for quick checks",flag,0,null)){
+        try{File.GetAttributes(flag);locked=true;}catch(FileNotFoundException){locked=false;}catch(DirectoryNotFoundException){locked=false;}}
+       quickLocked=locked;QuickProtection.Check(cfg,result.Matches,locked,fastFailures);}
+       catch(Exception e){fastError=GuardTrace.LastDetail+" | "+e.GetBaseException().Message;}finally{quickMs=quickClock.ElapsedMilliseconds;}}
+      return result;
+     }finally{GuardTrace.Finish();}
+    });
+    while(!task.Wait(250)){
+     if(parent.HasExited)return;
+     string description=GuardTrace.SlowStep(Volatile.Read(ref captureThread));
+     if(description!=null && description!=priorStep){scanPulse.Advance(description);priorStep=description;}
+     var step=Volatile.Read(ref current);
+     if(step!=null && step!=reported && step.Milliseconds>=2000){
+      reported=step;
+
+      Data.Log("process-query-slow",step+" elapsed "+step.Milliseconds+" ms");
+     }
+    }
+    if(parent.HasExited)return;
+    var snapshot=task.GetAwaiter().GetResult();
+    if(snapshot.ElapsedMs>=2000)Data.Log("process-scan-slow","Total "+snapshot.ElapsedMs+" ms; enumeration "+snapshot.EnumerateMs+" ms; slowest path "+snapshot.Slowest+" "+snapshot.SlowestMs+" ms");
+    string json=Data.Json(new{Generation=generation,Sequence=sequence,WorkerPid=workerId,MonitorPid=parentId,At=DateTime.UtcNow.ToString("o"),Snapshot=snapshot,QuickChecked=quick,QuickElapsedMs=quickMs,CycleElapsedMs=cycle.ElapsedMilliseconds,FastFailures=fastFailures,QuickError=fastError});
+    box.Publish(json,sequence);export.Publish(json);
+    if(!quick){string flag=Path.Combine(Data.State,"lock.json");using(GuardTrace.Begin("Read legacy scanner interval flag",flag,0,null))quickLocked=File.Exists(flag);}
+   }while(!parent.WaitForExit(quickLocked?450:1900));
+   }
+  }
  }
 }
 
 static class Watch {
- public static bool Target(string name,string path,IDictionary<string,object> cfg){
-  if(String.IsNullOrEmpty(path))return false;
-  if(System.Text.RegularExpressions.Regex.IsMatch(path,@"^C:\\Program Files\\WindowsApps\\Claude_[^\\]+\\app\\(?:[^\\]+\\)*[^\\]+\.exe$",System.Text.RegularExpressions.RegexOptions.IgnoreCase))return true;
-  if(name.Equals("node",StringComparison.OrdinalIgnoreCase))return path.Equals(Data.Text(cfg,"DedicatedNode"),StringComparison.OrdinalIgnoreCase);
-  if(!name.Equals("claude",StringComparison.OrdinalIgnoreCase))return false;
-  string prefix=@"C:\Program Files\WindowsApps\Claude_",suffix=@"\app\claude.exe";
-  bool desktop=path.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)&&path.EndsWith(suffix,StringComparison.OrdinalIgnoreCase)&&path.Length>prefix.Length+suffix.Length&&path.Substring(prefix.Length,path.Length-prefix.Length-suffix.Length).IndexOf('\\')<0;
-  return desktop||path.StartsWith(Data.Text(cfg,"CodeRoot").TrimEnd('\\')+"\\",StringComparison.OrdinalIgnoreCase);
+ // Confirmation starts when the supervisor observes the first missed heartbeat.
+ // An already old file (for example after resume) cannot skip the second sample.
+ internal const int ConfirmationSeconds=60;
+ internal sealed class Heartbeat {
+  long? firstMiss;
+  long? previousSample;
+  public long LastGapMs {get;private set;}
+  public long ObservedMs {get;private set;}
+  DateTime confirmationStarted;
+  public string Observe(bool stale,long milliseconds,DateTime sampleUtc,DateTime lastProgress){
+   LastGapMs=previousSample.HasValue?milliseconds-previousSample.Value:0;
+   previousSample=milliseconds;ObservedMs=0;
+   if(!stale){bool recovered=firstMiss.HasValue;firstMiss=null;return recovered?"recovered":"healthy";}
+   bool gap=LastGapMs>10000;
+   if(!firstMiss.HasValue || gap || (lastProgress>confirmationStarted && lastProgress<=sampleUtc)){
+    string phase=!firstMiss.HasValue?"warning":gap?"observation-gap":"progress";
+    firstMiss=milliseconds;confirmationStarted=sampleUtc;
+    return phase;
+   }
+   ObservedMs=milliseconds-firstMiss.Value;
+   return ObservedMs>=ConfirmationSeconds*1000L?"unresponsive":"confirming";
+  }
  }
- public static bool KillExact(int id,string path){using(var p=Process.GetProcessById(id)){if(!String.Equals(p.MainModule.FileName,path,StringComparison.OrdinalIgnoreCase))return false;p.Kill();return true;}}
- public static void Stop(IDictionary<string,object> cfg){foreach(var p in Process.GetProcesses())using(p){string name="unknown";try{name=p.ProcessName;string path=p.MainModule.FileName;if(Target(name,path,cfg)&&KillExact(p.Id,path))Data.Log("terminated",name+" PID "+p.Id);}catch(Exception e){if(name=="claude"||name=="cowork-svc"||name.StartsWith("claude-ssh-")||name=="github-mcp-server")Data.Log("termination-error",name+" PID "+p.Id+": "+e.Message);}}}
+ static DateTime ReportTime(IDictionary<string,object> report){
+  DateTime value;
+  return DateTime.TryParse(Data.Text(report,"At"),null,System.Globalization.DateTimeStyles.RoundtripKind,out value)?value.ToUniversalTime():DateTime.MinValue;
+ }
+ sealed class MonitorReading {
+  public int Pid;
+  public DateTime At;
+  public string Step="主监控未留下当前步骤",Source="status";
+  public bool IsStale(DateTime now){return At>now.AddSeconds(5)||At<now.AddSeconds(-10);}
+ }
+ static MonitorReading ReadMonitor(MonitorPulseReader reader,GuardFiles files){
+  Dictionary<string,object> status=null;
+  try{status=files.CachedJson(Path.Combine(Data.State,"status.json"));}catch(Exception){}
+  var cached=reader.ReadCurrent();
+  if(cached!=null && cached.At>=DateTime.UtcNow.AddSeconds(-10) && cached.At<=DateTime.UtcNow.AddSeconds(5)){
+   int pid;
+   if(Data.Fresh(status,10)&&Int32.TryParse(Data.Text(status,"Pid"),out pid))
+    cached=reader.TryHandoff(pid,Data.Text(status,"ProgressToken"),cached.At)??cached;
+   return new MonitorReading{Pid=reader.OwnerPid,At=cached.At,Step=cached.Step+" ("+cached.At.ToString("o")+")",Source="shared-memory"};
+  }
+  var result=new MonitorReading{At=ReportTime(status)};
+  Int32.TryParse(Data.Text(status,"Pid"),out result.Pid);
+  string token=Data.Text(status,"ProgressToken");
+  // A transient unreadable status file cannot invalidate the last positively identified writer.
+  var mark=status==null?reader.ReadCurrent():reader.Read(result.Pid,token);
+  if(status==null && mark!=null)result.Pid=reader.OwnerPid;
+  if(mark!=null){
+   result.Step=mark.Step+" ("+mark.At.ToString("o")+")";
+   if(mark.At<=DateTime.UtcNow.AddSeconds(5)){
+    result.Source="shared-memory";
+    if(mark.At>result.At)result.At=mark.At;
+   }
+  }else if(result.IsStale(DateTime.UtcNow)){
+   Dictionary<string,object> saved=null;
+   try{saved=files.CachedJson(Path.Combine(Data.State,"monitor-progress.json"));}catch(Exception){}
+   if(result.Pid>0 && Data.Text(saved,"Pid")==Data.Text(status,"Pid") && Data.Text(saved,"ProgressToken")==token){
+    DateTime marker=ReportTime(saved);
+    result.Step=Data.Text(saved,"Step")+" ("+Data.Text(saved,"At")+")";
+    if(marker>result.At && marker<=DateTime.UtcNow.AddSeconds(5)){result.At=marker;result.Source="progress-file";}
+   }
+  }
+  return result;
+ }
+ internal static string ProxyFailure(object enabled,object server,byte[] flags,IPEndPoint[] listeners){
+  if(!Object.Equals(enabled,1)||!Object.Equals(server,"127.0.0.1:12460")||flags==null||flags.Length<9||flags[8]!=3)return "Windows proxy changed";
+  foreach(int port in new[]{12460,18791}){
+   if(!Array.Exists(listeners,delegate(IPEndPoint p){return p.Port==port && p.Address.Equals(IPAddress.Loopback);}))return "Missing local listener "+port;
+  }
+  return null;
+ }
+ internal static string ProxySettingsFailure(){
+  using(GuardTrace.Begin("Read WinINet proxy configuration",@"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",0,null))
+  using(var inet=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
+  using(var connections=inet==null?null:inet.OpenSubKey("Connections")){
+   object enabled=inet==null?null:inet.GetValue("ProxyEnable"),server=inet==null?null:inet.GetValue("ProxyServer");
+   var flags=connections==null?null:connections.GetValue("DefaultConnectionSettings") as byte[];
+   return !Object.Equals(enabled,1)||!Object.Equals(server,"127.0.0.1:12460")||flags==null||flags.Length<9||flags[8]!=3?"Windows proxy changed":null;
+  }
+ }
+ static string CheckProxy(){
+  string fault=ProxySettingsFailure();if(fault!=null)return fault;
+  using(GuardTrace.Begin("Enumerate proxy listeners","TCP 12460, 18791",0,null)){
+   var endpoints=IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
+   foreach(int port in new[]{12460,18791})if(!Array.Exists(endpoints,p=>p.Port==port && p.Address.Equals(IPAddress.Loopback)))return "Missing local listener "+port;
+   return null;
+  }
+ }
+ public static bool Target(string name,string path,IDictionary<string,object> cfg){
+  return ProcessInventory.IsProtected(name,path,Data.Text(cfg,"DedicatedNode"),Data.Text(cfg,"CodeRoot"));
+ }
+ public static bool KillExact(int id,string path){return ProcessInventory.StopExact(id,path);}
+ static void Stop(IDictionary<string,object> cfg){
+  var scan=ProbeTools.Capture(Data.Text(cfg,"DedicatedNode"),Data.Text(cfg,"CodeRoot"));
+  foreach(string failure in scan.Failures)Data.Log("termination-error",failure);
+  foreach(var match in scan.Matches){
+   try{
+    // A slow emergency sweep can finish after the operator has started recovery.
+    if(!Data.Armed||!File.Exists(Path.Combine(Data.State,"lock.json")))return;
+    if(String.Equals(match.Path,Data.Text(cfg,"DedicatedNode"),StringComparison.OrdinalIgnoreCase)){
+     var status=Data.Read(Path.Combine(Data.State,"status.json"));
+     if(Data.Fresh(status,10)&&Data.Text(status,"Mode")=="VERIFYING_UNLOCK")continue;
+    }
+    using(GuardTrace.Begin("Stop verified protected process",match.Path,match.Id,match.Name))if(KillExact(match.Id,match.Path))Data.Log("terminated",match.Name+" PID "+match.Id);
+   }
+   catch(Exception e){Data.Log("termination-error",match.Name+" PID "+match.Id+": "+e.Message);}
+  }
+ }
+ static Task stopping;
+ static void RequestStop(IDictionary<string,object> cfg){
+  if(stopping==null || stopping.IsCompleted)
+   stopping=Task.Run(()=>{try{Stop(cfg);}catch(Exception e){Data.Log("termination-error",e.Message);}});
+ }
+ static Task restarting;
  static void StartGuard(IDictionary<string,object> cfg){
+  if(restarting==null||restarting.IsCompleted)restarting=Task.Run(()=>{using(GuardTrace.Begin("Restart monitor task",Data.Text(cfg,"GuardTask"),0,null))try{StartGuardTask(cfg);}catch(Exception e){Data.Log("restart-warning",e.Message);}});
+ }
+ static void StartGuardTask(IDictionary<string,object> cfg){
   object service=null,folder=null,task=null;
   try{service=Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service"));dynamic s=service;s.Connect();folder=s.GetFolder("\\");dynamic f=folder;task=f.GetTask(Data.Text(cfg,"GuardTask"));dynamic t=task;if((int)t.State!=4)t.Run(null);}
   finally{foreach(object o in new[]{task,folder,service})if(o!=null&&Marshal.IsComObject(o))Marshal.FinalReleaseComObject(o);}
  }
  public static void Run(){
   using(var mutex=new Mutex(false,"Global\\ClaudeNetworkGuard-Supervisor-v1")){bool own=false;try{own=mutex.WaitOne(1500);}catch(AbandonedMutexException){own=true;}if(!own){Data.Log("startup-busy","Supervisor mutex still owned");return;}
+   GuardTrace.Initialize(Data.State,"supervisor",Guid.NewGuid().ToString("N"));
    var cfg=Data.Read(Path.Combine(Data.Root,"config.json"));int pid=Process.GetCurrentProcess().Id;int session=Process.GetCurrentProcess().SessionId;
    Data.Log("started","Native lightweight supervisor started");
+   var heartbeat=new Heartbeat();var clock=Stopwatch.StartNew();
+   var proxy=new ProxySampler(CheckProxy);
+   long unknownSince=-1,lastCycle=-1,lastFlags=0;
+   using(var pulse=new MonitorPulse(Data.State,pid,"supervisor",Guid.NewGuid().ToString("N")))
+   using(var reader=new MonitorPulseReader()){
+   string lockFile=Path.Combine(Data.State,"lock.json");
+   var files=new GuardFiles();string armFile=Path.Combine(Data.State,"armed");
+   bool lockSeen=false,armed=true,policyLocked=false;
+   var warm=Stopwatch.StartNew();
+   while(warm.ElapsedMilliseconds<1500){
+    var aa=files.Poll(armFile,false);var ll=files.Poll(lockFile,false);
+    var ss=files.Poll(Path.Combine(Data.State,"status.json"),true);var pp=files.Poll(Path.Combine(Data.State,"monitor-progress.json"),true);
+    if(aa.Seen&&ll.Seen&&ss.Seen&&pp.Seen)break;Thread.Sleep(50);
+   }
    while(true){try{
-    Dictionary<string,object> status=null;try{status=Data.Read(Path.Combine(Data.State,"status.json"));}catch{}
-    bool stale=!Data.Fresh(status,10);
-    if(stale&&Data.Armed){Data.Lock("Monitor heartbeat missing/stale (10s)");Stop(cfg);}
-    if(stale)StartGuard(cfg);
-    Data.Write(Path.Combine(Data.State,"supervisor.json"),new{At=DateTime.UtcNow.ToString("o"),Pid=pid,SessionId=session,GuardStale=stale,Implementation="native-v2"});
-   }catch(Exception e){try{Data.Log("supervisor-error",e.Message);}catch{}if(Data.Armed){try{Data.Lock("Supervisor check failed");Stop(cfg);}catch{}}}
+    pulse.Advance("Verify protection state");GuardTrace.Phase("Verify protection state",lockFile,0,null);
+    var arm=files.Poll(armFile,false);var stop=files.Poll(lockFile,false);
+    bool oldArmed=armed,oldLocked=policyLocked;
+    if(arm.Seen && arm.Error==null)armed=arm.Present;
+    if(stop.Seen && stop.Error==null)policyLocked=stop.Present;
+    if(oldArmed!=armed || oldLocked!=policyLocked)proxy.Reset();
+    if(armed && !policyLocked){
+     string fault=proxy.Poll(clock.ElapsedMilliseconds);
+     if(fault!=null){Data.Lock(fault);policyLocked=true;files.Invalidate(lockFile);proxy.Reset();}
+    }
+    if(arm.Seen&&stop.Seen&&arm.Error==null&&stop.Error==null&&(DateTime.UtcNow-arm.Checked).TotalSeconds<5&&(DateTime.UtcNow-stop.Checked).TotalSeconds<5)lastFlags=clock.ElapsedMilliseconds;
+    else if(clock.ElapsedMilliseconds-lastFlags>10000)throw new IOException("Cannot verify armed/lock control files");
+    pulse.Advance("Read monitor heartbeat");GuardTrace.Phase("Read monitor heartbeat","status.json / shared memory",reader.OwnerPid,"powershell");
+    var sample=ReadMonitor(reader,files);
+    DateTime now=DateTime.UtcNow;
+    bool stale=sample.IsStale(now);
+    string phase=heartbeat.Observe(stale,clock.ElapsedMilliseconds,now,sample.At);
+    long gap=heartbeat.LastGapMs;
+    if(phase=="unresponsive" && armed && !policyLocked){
+     // Sample again after disk access so newly observed work or a sampling gap cancels this decision.
+     sample=ReadMonitor(reader,files);now=DateTime.UtcNow;stale=sample.IsStale(now);
+     phase=heartbeat.Observe(stale,clock.ElapsedMilliseconds,now,sample.At);
+     gap=Math.Max(gap,heartbeat.LastGapMs);
+     if(phase=="unresponsive"){Data.Lock("主监控 powershell PID "+sample.Pid+" 心跳告警后持续采样 "+ConfirmationSeconds+" 秒仍无响应。最近步骤："+sample.Step);policyLocked=true;files.Invalidate(lockFile);}
+    }
+    string step=sample.Step;
+    if(gap>10000)Data.Log("monitor-observation-gap","独立看守两次采样相隔 "+gap+" ms，当前 "+phase+"。最近步骤："+step);
+    if(phase=="progress")Data.Log("monitor-heartbeat-progress","复核期间主监控曾有进展，重新计时。最近步骤："+step);
+    if(phase=="warning")Data.Log("monitor-heartbeat-warning","主监控 powershell PID "+sample.Pid+" 超过 10 秒无进展，开始复核。最近步骤："+step);
+    if(phase=="recovered")Data.Log("monitor-heartbeat-recovered","主监控已重新报告进展");
+    bool confirmed=phase=="unresponsive";
+    pulse.PublishStatus(Data.Json(new{ProgressToken=pulse.Token,At=now.ToString("o"),Pid=pid,SessionId=session,GuardStale=stale,HeartbeatPhase=phase,MonitorStep=step,MonitorPid=sample.Pid,MonitorProgressAt=sample.At.ToString("o"),ProgressSource=sample.Source,ObserverGapMs=gap,ConfirmationObservedMs=heartbeat.ObservedMs,Implementation="native-v7",HeartbeatConfirmSeconds=ConfirmationSeconds}));
+    if(armed){
+     // The probe can latch an exit mismatch even when the main monitor is blocked.
+     bool locked=policyLocked;
+     if(locked && (!lockSeen || confirmed))RequestStop(cfg);
+     lockSeen=locked;
+    }
+    if(confirmed){using(GuardTrace.Begin("Request monitor restart via Task Scheduler",Data.Text(cfg,"GuardTask"),0,null))StartGuard(cfg);}
+    unknownSince=-1;GuardTrace.Finish();
+   }catch(Exception e){
+    long tick=clock.ElapsedMilliseconds;if(unknownSince<0 || (lastCycle>=0 && tick-lastCycle>10000)){
+     unknownSince=tick;Data.Log("supervisor-check-warning",GuardTrace.CurrentStep+": "+e.GetBaseException().Message);
+    }else if(tick-unknownSince>=60000 && armed){Data.Lock("Supervisor verification unavailable for 60 observed seconds: "+GuardTrace.CurrentStep);RequestStop(cfg);}
+   }
+   lastCycle=clock.ElapsedMilliseconds;
    Thread.Sleep(1000);
+   }
    }
   }
  }
@@ -138,27 +385,62 @@ class Dashboard:Form {
  void ResizeCards(){foreach(var card in groups)if(card!=null)card.Width=Math.Max(300,cards.ClientSize.Width-SystemInformation.VerticalScrollBarWidth-4);}
  void Command(string action){try{Data.Write(Path.Combine(Data.State,"command.json"),new{Action=action,At=DateTime.UtcNow.ToString("o"),Id=Guid.NewGuid().ToString()});reason.Text="请求已提交，等待后台处理。";}catch(Exception e){reason.Text=e.Message;}}
  void RefreshState(){try{
-  var s=Data.Read(Path.Combine(Data.State,"status.json"));var sup=Data.Read(Path.Combine(Data.State,"supervisor.json"));var h=Data.Read(Path.Combine(Data.State,"health.json"));string m=Data.Text(s,"Mode");bool warning=false;foreach(object item in (object[])h["Checks"])if(Data.Text((Dictionary<string,object>)item,"Status")=="warning")warning=true;if(m=="HEALTHY"&&warning)m="WARNING";if(!Data.Fresh(s,10)||!Data.Fresh(sup,10))m="OFFLINE";
-  var labels=new Dictionary<string,string>{{"WARNING","保护已启用 · 出口检测提醒"},{"HEALTHY","保护已启用 · 当前检查正常"},{"OBSERVE","观察模式 · 尚未启用自动停止"},{"LOCKED","已锁定 · 正在停止 Claude"},{"VERIFYING_UNLOCK","解锁核验中 · Claude 仍被停止"},{"ERROR","监控异常 · 请查看记录"},{"CHECKING","检查进行中"},{"OFFLINE","后台心跳失联 · 不能确认保护"}};mode.Text=labels.ContainsKey(m)?labels[m]:m;mode.ForeColor=m=="HEALTHY"?Color.SeaGreen:((m=="OBSERVE"||m=="WARNING")?Color.DarkGoldenrod:Color.Maroon);
-  object lockObj;s.TryGetValue("Lock",out lockObj);var l=lockObj as Dictionary<string,object>;reason.Text=(l==null?"":"锁定原因："+Data.Text(l,"Reason")+"  ")+Data.Text(s,"Notice");
+  var s=Data.Read(Path.Combine(Data.State,"status.json"));var sup=Data.Read(Path.Combine(Data.State,"supervisor.json"));var h=Data.Read(Path.Combine(Data.State,"health.json"));string m=Data.Text(s,"Mode");bool warning=false;foreach(object item in (object[])h["Checks"])if(Data.Text((Dictionary<string,object>)item,"Status")=="warning")warning=true;if(m=="HEALTHY"&&warning)m="WARNING";string heartbeatNote="";if(!Data.Fresh(sup,10)){m=Data.Fresh(sup,10+Watch.ConfirmationSeconds)?"HEARTBEAT_WARNING":"OFFLINE";heartbeatNote="独立看守的心跳未更新";}else if(Data.Flag(sup,"GuardStale")){m=Data.Text(sup,"HeartbeatPhase")=="unresponsive"?"OFFLINE":"HEARTBEAT_WARNING";heartbeatNote=Data.Text(sup,"MonitorStep");}
+  string lockPath=Path.Combine(Data.State,"lock.json");var liveLock=File.Exists(lockPath)?Data.Read(lockPath):null;if(liveLock!=null && m!="VERIFYING_UNLOCK")m="LOCKED";var labels=new Dictionary<string,string>{{"HEARTBEAT_WARNING","心跳延迟 · 正在复核"},{"WARNING","保护已启用 · 出口检测提醒"},{"HEALTHY","保护已启用 · 当前检查正常"},{"OBSERVE","观察模式 · 尚未启用自动停止"},{"LOCKED","已锁定 · 正在停止 Claude"},{"VERIFYING_UNLOCK","解锁核验中 · Claude 仍被停止"},{"ERROR","监控异常 · 请查看记录"},{"CHECKING","检查进行中"},{"OFFLINE","后台心跳失联 · 不能确认保护"}};mode.Text=labels.ContainsKey(m)?labels[m]:m;mode.ForeColor=m=="HEALTHY"?Color.SeaGreen:((m=="OBSERVE"||m=="WARNING"||m=="HEARTBEAT_WARNING")?Color.DarkGoldenrod:Color.Maroon);
+  var l=liveLock;reason.Text=(l==null?"":"锁定原因："+Data.Text(l,"Reason")+"  ")+(heartbeatNote.Length>0?heartbeatNote:Data.Text(s,"Notice"));
   string report=Data.Text(h,"At");if(report!=lastReport){int pass=0,fail=0,warn=0;var buckets=new List<Dictionary<string,object>>[6];for(int i=0;i<6;i++)buckets[i]=new List<Dictionary<string,object>>();string exit="待确认";foreach(object o in (object[])h["Checks"]){var c=(Dictionary<string,object>)o;string status=Data.Text(c,"Status"),name=Data.Text(c,"Name");if(status=="pass")pass++;else if(status=="warning")warn++;else if(status!="quarantined")fail++;buckets[Category(name)].Add(c);if(name=="Live:static exit"&&status=="pass")exit=Data.Text(h,"ExpectedExit");else if(name=="Live:static exit"&&status=="fail")exit="与目标不符";}
-   cards.SuspendLayout();for(int i=0;i<6;i++)groups[i].UpdateRows(Titles[i],Descriptions[i],buckets[i]);var sorted=new List<CheckCard>(groups);sorted.Sort(delegate(CheckCard a,CheckCard b){int rank=b.Severity.CompareTo(a.Severity);return rank!=0?rank:a.Index.CompareTo(b.Index);});for(int i=0;i<sorted.Count;i++)cards.Controls.SetChildIndex(sorted[i],i);cards.ResumeLayout();DateTime t=DateTime.Parse(report,null,System.Globalization.DateTimeStyles.RoundtripKind);info.Text="当前出口 "+exit+"    |    "+pass+" / "+((object[])h["Checks"]).Length+" 项通过    提醒 "+warn+"    异常 "+fail+"    |    最近检查 "+t.ToLocalTime().ToString("HH:mm:ss");lastReport=report;
+   cards.SuspendLayout();for(int i=0;i<6;i++)groups[i].UpdateRows(Titles[i],Descriptions[i],buckets[i]);var sorted=new List<CheckCard>(groups);sorted.Sort(delegate(CheckCard a,CheckCard b){int rank=b.Severity.CompareTo(a.Severity);return rank!=0?rank:a.Index.CompareTo(b.Index);});for(int i=0;i<sorted.Count;i++)cards.Controls.SetChildIndex(sorted[i],i);cards.ResumeLayout();DateTimeOffset t=DateTimeOffset.Parse(report,System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.AssumeUniversal);info.Text="当前出口 "+exit+"    |    "+pass+" / "+((object[])h["Checks"]).Length+" 项通过    提醒 "+warn+"    异常 "+fail+"    |    最近检查（北京时间） "+t.ToOffset(TimeSpan.FromHours(8)).ToString("HH:mm:ss",System.Globalization.CultureInfo.InvariantCulture);lastReport=report;
   }
-  stop.Enabled=Data.Flag(s,"Armed")&&m!="OFFLINE";unlock.Enabled=m=="LOCKED";if(m!=lastMode&&(m=="LOCKED"||m=="ERROR"||m=="OFFLINE"||m=="WARNING"))tray.ShowBalloonTip(8000,"Claude 网络守护",mode.Text,ToolTipIcon.Warning);lastMode=m;
+  stop.Enabled=Data.Flag(s,"Armed")&&m!="OFFLINE";unlock.Enabled=m=="LOCKED"&&Data.Fresh(s,10)&&Data.Fresh(sup,10);if(m!=lastMode&&(m=="LOCKED"||m=="ERROR"||m=="OFFLINE"||m=="WARNING"||m=="HEARTBEAT_WARNING"))tray.ShowBalloonTip(8000,"Claude 网络守护",mode.Text,ToolTipIcon.Warning);lastMode=m;
   if(!String.IsNullOrEmpty(preview)&&!File.Exists(preview)){using(var bitmap=new Bitmap(Width,Height)){DrawToBitmap(bitmap,new Rectangle(0,0,Width,Height));bitmap.Save(preview,System.Drawing.Imaging.ImageFormat.Png);}}
  }catch(Exception e){mode.Text="后台尚未就绪";reason.Text=e.Message;}}
 }
 
 static class Program {
  [STAThread]static int Main(string[] args){try{
+  if(args.Length==4&&(args[0]=="--process-inventory"||args[0]=="--guard-inventory")){InventoryWorker.Run(Int32.Parse(args[1]),Int64.Parse(args[2]),Guid.ParseExact(args[3],"N").ToString("N"),args[0]=="--guard-inventory");return 0;}
   if(args.Length>0&&args[0]=="--supervisor"){Watch.Run();return 0;}
   if(args.Length>0&&args[0]=="--self-test"){SelfTest();return 0;}
   if(args.Length>0&&args[0]=="--sleep"){Thread.Sleep(60000);return 0;}
   Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);Application.Run(new Dashboard(args.Length>1&&args[0]=="--preview"?args[1]:null));return 0;
  }catch(Exception e){File.WriteAllText(Path.Combine(Data.State,"native-error-"+Process.GetCurrentProcess().Id+".log"),e.ToString());return 1;}}
  static void Assert(bool condition,string name){if(!condition)throw new Exception("Test failed: "+name);}
+ static void TestProxyVerification(){
+  using(var first=new ManualResetEventSlim(false))using(var entered=new ManualResetEventSlim(false)){
+   int launches=0;
+   var sampler=new ProxySampler(()=>{if(Interlocked.Increment(ref launches)==1){entered.Set();first.Wait();return "old";}return "verified mismatch";});
+   try{
+    Assert(sampler.Poll(0)==null&&entered.Wait(3000),"start blocked proxy measurement");
+    Assert(sampler.Poll(10000)==null,"single stuck measurement produces a warning");
+    Assert(SpinWait.SpinUntil(()=>sampler.Poll(10001)=="verified mismatch",3000),"independent confirmed proxy drop reaches supervisor immediately");
+   }finally{first.Set();}
+  }
+  using(var release=new ManualResetEventSlim(false)){
+   int launches=0;
+   var sampler=new ProxySampler(()=>{Interlocked.Increment(ref launches);release.Wait();return "old result";});
+   try{
+    sampler.Poll(0);sampler.Poll(10000);
+    Assert(SpinWait.SpinUntil(()=>Volatile.Read(ref launches)==2,3000),"bounded independent verification starts");
+    sampler.Reset();sampler.Poll(15000);sampler.Reset();sampler.Poll(16000);
+    Assert(Volatile.Read(ref launches)==2,"arm or unlock transition keeps at most two outstanding checks");
+    sampler.Poll(200000);
+    for(long t=201000;t<260000;t+=1000)Assert(sampler.Poll(t)==null,"gap cannot confirm lost proxy measurements");
+    Assert(sampler.Poll(260000)!=null,"persistent unavailable proxy measurement locks after observed confirmation");
+   }finally{release.Set();}
+  }
+ }
  static void SelfTest(){
   var cfg=Data.Read(Path.Combine(Data.Root,"config.json"));
+  var baseTime=new DateTime(2026,11,27,1,15,0,DateTimeKind.Utc);
+  var h=new Watch.Heartbeat();
+  Assert(h.Observe(true,0,baseTime,baseTime.AddSeconds(-10))=="warning","missed monitor sample");
+  // Replay the 149.562 s between the incident's warning and its lock, then prove a real stall still locks.
+  Assert(h.Observe(true,149562,baseTime.AddMilliseconds(149562),baseTime.AddSeconds(-10))=="observation-gap","observer pause cannot confirm a lock");
+  DateTime marker=baseTime.AddMilliseconds(150000);
+  Assert(h.Observe(true,155000,baseTime.AddSeconds(155),marker)=="progress","late sample proves progress after warning");
+  for(int second=156;second<215;second++)if(h.Observe(true,second*1000L,baseTime.AddSeconds(second),marker)!="confirming")throw new Exception("Early lock on continuous observation");
+  Assert(h.Observe(true,215000,baseTime.AddSeconds(215),marker)=="unresponsive","real outage confirmed after 60 observed seconds");
+  Assert(h.Observe(false,216000,baseTime.AddSeconds(216),baseTime.AddSeconds(216))=="recovered","fresh heartbeat after confirmation");
   Assert(Watch.Target("claude",@"C:\Program Files\WindowsApps\Claude_99_x64\app\claude.exe",cfg),"desktop");
   Assert(Watch.Target("cowork-svc",@"C:\Program Files\WindowsApps\Claude_99_x64\app\resources\cowork-svc.exe",cfg),"cowork");
   Assert(Watch.Target("new-helper",@"C:\Program Files\WindowsApps\Claude_99_x64\app\resources\new-helper.exe",cfg),"future helper");
@@ -173,6 +455,7 @@ static class Program {
   var held=new FileStream(f,FileMode.Open,FileAccess.Read,FileShare.ReadWrite);var t=new Thread(delegate(){Thread.Sleep(300);held.Dispose();});t.Start();Data.Write(f,new{Value=3});t.Join();Assert(Convert.ToInt32(Data.Read(f)["Value"])==3,"retry sharing");
   bool failed=false;using(var locked=new FileStream(f,FileMode.Open,FileAccess.Read,FileShare.ReadWrite)){try{Data.Write(f,new{Value=4});}catch(IOException){failed=true;}}Assert(failed&&Convert.ToInt32(Data.Read(f)["Value"])==3,"permanent error preserved");
   var psi=new ProcessStartInfo(Application.ExecutablePath,"--sleep"){UseShellExecute=false,CreateNoWindow=true};using(var p=Process.Start(psi)){try{Thread.Sleep(300);Assert(Watch.KillExact(p.Id,Application.ExecutablePath),"stop owned dummy");Assert(p.WaitForExit(3000),"dummy exited");}finally{if(!p.HasExited)p.Kill();}}
-  Data.Write(Path.Combine(Data.Root,"native-tests.json"),new{At=DateTime.UtcNow.ToString("o"),AllPassed=true,Checks=17,RealClaudeFaultInjected=false});
+  TestProxyVerification();
+  Data.Write(Path.Combine(Data.Root,"native-tests.json"),new{At=DateTime.UtcNow.ToString("o"),AllPassed=true,Checks=29,RealClaudeFaultInjected=false});
  }
 }

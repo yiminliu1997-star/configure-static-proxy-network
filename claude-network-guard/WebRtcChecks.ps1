@@ -1,4 +1,4 @@
-﻿function Test-WebRtcSnapshots($Browser,$Snapshots){
+function Test-WebRtcSnapshots($Browser,$Snapshots){
  $handlingOk=$true;$overridesOk=$true;$exceptionsOk=$true
  if(-not $Snapshots){$handlingOk=$false;$overridesOk=$false;$exceptionsOk=$false}
  foreach($snapshot in $Snapshots){
@@ -19,7 +19,7 @@
   @{Label='URL overrides restricted';Passed=$overridesOk},
   @{Label='no local-IP exposure exceptions';Passed=$exceptionsOk}
  )){
-  [pscustomobject]@{Name=('WebRTC:'+$Browser+' '+$check.Label);Status=$(if($check.Passed){'pass'}else{'fail'});Detail='Mandatory registry policies, 32/64-bit views; browser runtime requires separate verification'}
+  [pscustomobject]@{Name=('WebRTC:'+$Browser+' '+$check.Label);Status=$(if(@($Snapshots|Where-Object Error).Count){'unknown'}elseif($check.Passed){'pass'}else{'fail'});Detail='Mandatory registry policies, 32/64-bit views; browser runtime requires separate verification'}
  }
 }
 function Get-WebRtcChecks {
@@ -31,6 +31,7 @@ function Get-WebRtcChecks {
   foreach($view in @('Registry64','Registry32')){
    $snapshot=[pscustomobject]@{MachineHandling=$null;UserHandling=$null;OverrideValues=@();AllowedUrlCount=0;Error=$false}
    foreach($hive in @('LocalMachine','CurrentUser')){
+    if($script:traceEnabled){Set-ProbeStep 'Read browser WebRTC policy' ($hive+' '+$view+' '+$browser.Path)}
     $base=$null;$key=$null;$allowed=$null
     try{
      $base=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::$hive,[Microsoft.Win32.RegistryView]::$view)

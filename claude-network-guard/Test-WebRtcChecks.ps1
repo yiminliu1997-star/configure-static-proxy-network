@@ -15,7 +15,9 @@ foreach($scenario in @('secure-user','secure-machine','missing','permissive','un
  $inputSnapshots=if($scenario -eq 'empty'){@()}else{@($snapshot)}
  $result=@(Test-WebRtcSnapshots 'TestBrowser' $inputSnapshots)
  $expectedPass=$scenario -in @('secure-user','secure-machine','safe-url')
- $passed=(@($result|Where-Object Status -eq 'fail').Count -eq 0)
+ if($scenario -eq 'read-error' -and @($result|Where-Object Status -ne 'unknown').Count){throw 'Unreadable policies must be unknown'}
+ if($scenario -ne 'read-error' -and @($result|Where-Object Status -eq 'unknown').Count){throw "Unexpected unknown status for $scenario"}
+ $passed=(@($result|Where-Object Status -ne 'pass').Count -eq 0)
  if($passed -ne $expectedPass -or $result.Count -ne 3){throw "Unexpected result for $scenario"}
  Write-Output "PASS $scenario"
 }

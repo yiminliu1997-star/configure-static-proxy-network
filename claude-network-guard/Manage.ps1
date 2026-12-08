@@ -25,7 +25,7 @@ try{
      if($entry.Name -eq $Config.SupervisorTask){$taskAction=New-ScheduledTaskAction -Execute "$AppRoot\ClaudeNetworkGuard.exe" -Argument '--supervisor' -WorkingDirectory $AppRoot}
      $trigger=New-ScheduledTaskTrigger -AtLogOn -User $Config.User
      $principal=New-ScheduledTaskPrincipal -UserId $Config.User -LogonType S4U -RunLevel Highest
-     $settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([timespan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+     $settings=New-ScheduledTaskSettingsSet -Priority 4 -ExecutionTimeLimit ([timespan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
      Register-ScheduledTask -TaskName $entry.Name -Action $taskAction -Trigger $trigger -Principal $principal -Settings $settings -Description 'Claude Network Guard: local monitoring and explicit lock; owned by ClaudeNetworkGuard' | Out-Null
      $registered+=$entry.Name
      Start-ScheduledTask -TaskName $entry.Name

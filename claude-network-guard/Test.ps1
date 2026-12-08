@@ -24,12 +24,17 @@ Write-Json "$StateRoot\sample.json" @{Value=1};Write-Json "$StateRoot\sample.jso
 Assert 'Atomic state update readable' ((Read-Json "$StateRoot\sample.json").Value -eq 2)
 # Exercise the exact termination function against a harmless process we create.
 # No production processes are returned by this test's process-discovery stub.
-$dummyFile=Join-Path $StateRoot 'sleep.ps1'
-[IO.File]::WriteAllText($dummyFile,'Start-Sleep -Seconds 60')
-$dummy=Start-Process -FilePath $Config.PowerShell -ArgumentList @('-NoProfile','-File',('"'+$dummyFile+'"')) -WindowStyle Hidden -PassThru
+$dummyFile=Join-Path $StateRoot 'node.exe'
+Copy-Item -LiteralPath "$AppRoot\ClaudeNetworkGuard.exe" -Destination $dummyFile
+Copy-Item -LiteralPath "$AppRoot\ClaudeProcessInventory.dll" -Destination $StateRoot
+$Config.DedicatedNode=$dummyFile
+$dummy=Start-Process -FilePath $dummyFile -ArgumentList '--sleep' -WindowStyle Hidden -PassThru
 try{
- $script:dummyRecord=[pscustomobject]@{Id=$dummy.Id;Name='harmless-test';Path=$Config.PowerShell}
+ $script:dummyRecord=[pscustomobject]@{Id=$dummy.Id;Name='node';Path=$dummyFile}
  function Get-ProtectedProcesses {return $script:dummyRecord}
+ Stop-Protected $true
+ Assert 'Recovery allows the exact diagnostic router' (-not $dummy.HasExited)
+ Assert 'Reused PID with a different image is not terminated' (-not [ClaudeGuard.ProcessInventory]::StopExact($dummy.Id,$Config.PowerShell) -and -not $dummy.HasExited)
  Stop-Protected $false
  Assert 'Stop action terminates owned test process' ($dummy.WaitForExit(5000))
  Assert 'Lock persists after termination' ([bool](Get-Lock))

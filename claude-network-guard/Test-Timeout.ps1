@@ -1,6 +1,7 @@
-$ErrorActionPreference='Stop'
+﻿$ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Net.Http
 $tokens=$null;$errors=$null;$ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'Probe.ps1'),[ref]$tokens,[ref]$errors);if($errors){throw ($errors|Out-String)};$source=$ast.Find({param($node)$node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Fetch'},$true).Extent.Text;. ([scriptblock]::Create($source))
+function Set-ProbeStep([string]$Step){}
 function Write-Event($Kind,$Message){}
 Add-Type -TypeDefinition @'
 using System;
